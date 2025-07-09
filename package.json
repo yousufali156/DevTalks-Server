@@ -23,5 +23,13 @@
   },
   "devDependencies": {
     "nodemon": "^3.1.10"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Programming-Hero-Web-Course4/b11a12-server-side-yousufali156.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Programming-Hero-Web-Course4/b11a12-server-side-yousufali156/issues"
+  },
+  "homepage": "https://github.com/Programming-Hero-Web-Course4/b11a12-server-side-yousufali156#readme"
 }

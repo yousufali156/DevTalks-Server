@@ -74,7 +74,6 @@ async function run() {
 
 
         // Comments Post work here 
-        // Start here 
         const { ObjectId } = require('mongodb');
 
         // GET: Get post by id
@@ -94,10 +93,10 @@ async function run() {
             }
         });
 
-        // PATCH: Vote on a post (toggle up/down vote per user)
+        // PATCH: Vote on a post (toggle up/down vote)
         app.patch('/posts/vote/:id', async (req, res) => {
             const { id } = req.params;
-            const { userId, voteType } = req.body; // userId is required here
+            const { userId, voteType } = req.body; 
 
             if (!userId || !['up', 'down'].includes(voteType)) {
                 return res.status(400).send({ error: 'Invalid vote data' });
@@ -109,7 +108,7 @@ async function run() {
 
                 const votes = post.votes || {};
 
-                const currentVote = votes[userId]; // current vote by this user, if any
+                const currentVote = votes[userId]; 
 
                 if (currentVote === voteType) {
                     // User clicked same vote again -> remove vote (toggle off)

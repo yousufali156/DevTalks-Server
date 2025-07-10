@@ -96,7 +96,7 @@ async function run() {
         // PATCH: Vote on a post (toggle up/down vote)
         app.patch('/posts/vote/:id', async (req, res) => {
             const { id } = req.params;
-            const { userId, voteType } = req.body; 
+            const { userId, voteType } = req.body;
 
             if (!userId || !['up', 'down'].includes(voteType)) {
                 return res.status(400).send({ error: 'Invalid vote data' });
@@ -108,7 +108,7 @@ async function run() {
 
                 const votes = post.votes || {};
 
-                const currentVote = votes[userId]; 
+                const currentVote = votes[userId];
 
                 if (currentVote === voteType) {
                     // User clicked same vote again -> remove vote (toggle off)
@@ -222,6 +222,38 @@ async function run() {
             );
             res.send(result);
         });
+
+
+
+        //  Banner Button logic 
+
+        // Aggregation to count posts per tag
+
+
+        app.get('/posts', async (req, res) => {
+            try {
+                const { tag } = req.query;
+                let query = {};
+
+                if (tag) {
+                    // Case-insensitive exact match for tag
+                    query.tag = { $regex: new RegExp(`^${tag}$`, 'i') };
+                }
+
+                const posts = await postsCollection.find(query).toArray();
+                res.json(posts);
+            } catch (err) {
+                res.status(500).json({ error: err.message });
+            }
+        });
+
+
+
+
+
+        //  Banner Button logic end
+
+
 
         // POST: Create Stripe Payment Intent
         app.post('/create-payment-intent', async (req, res) => {

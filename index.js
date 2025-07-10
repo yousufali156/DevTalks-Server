@@ -72,6 +72,113 @@ async function run() {
             res.send(result);
         });
 
+
+        // Comments Post work here 
+        // Start here 
+        const { ObjectId } = require('mongodb');
+
+        // GET: Get post by id
+        app.get('/posts/:id', async (req, res) => {
+            const { id } = req.params;
+            try {
+                const post = await postsCollection.findOne({ _id: new ObjectId(id) });
+                if (!post) return res.status(404).send({ error: 'Post not found' });
+
+                // Count votes from votes map (optional if you store separately)
+                post.upVote = Object.values(post.votes || {}).filter(v => v === 'up').length;
+                post.downVote = Object.values(post.votes || {}).filter(v => v === 'down').length;
+
+                res.send(post);
+            } catch (error) {
+                res.status(500).send({ error: error.message });
+            }
+        });
+
+        // PATCH: Vote on a post (toggle up/down vote per user)
+        app.patch('/posts/vote/:id', async (req, res) => {
+            const { id } = req.params;
+            const { userId, voteType } = req.body; // userId is required here
+
+            if (!userId || !['up', 'down'].includes(voteType)) {
+                return res.status(400).send({ error: 'Invalid vote data' });
+            }
+
+            try {
+                const post = await postsCollection.findOne({ _id: new ObjectId(id) });
+                if (!post) return res.status(404).send({ error: 'Post not found' });
+
+                const votes = post.votes || {};
+
+                const currentVote = votes[userId]; // current vote by this user, if any
+
+                if (currentVote === voteType) {
+                    // User clicked same vote again -> remove vote (toggle off)
+                    delete votes[userId];
+                } else {
+                    // User changed vote or new vote
+                    votes[userId] = voteType;
+                }
+
+                // Update votes map in DB
+                await postsCollection.updateOne(
+                    { _id: new ObjectId(id) },
+                    { $set: { votes } }
+                );
+
+                // Recalculate counts
+                const upVoteCount = Object.values(votes).filter(v => v === 'up').length;
+                const downVoteCount = Object.values(votes).filter(v => v === 'down').length;
+
+                // Send updated post info with votes and userVote
+                res.send({
+                    upVote: upVoteCount,
+                    downVote: downVoteCount,
+                    userVote: votes[userId] || null,
+                });
+            } catch (error) {
+                res.status(500).send({ error: error.message });
+            }
+        });
+
+        // POST: Add comment
+        app.post('/comments', async (req, res) => {
+            const comment = req.body; // expected: { postId, author, text }
+            if (!comment.postId || !comment.text) {
+                return res.status(400).send({ error: 'Missing comment data' });
+            }
+
+            try {
+                const result = await commentsCollection.insertOne({
+                    ...comment,
+                    createdAt: new Date(),
+                });
+
+                // Return the full inserted comment (with _id)
+                const insertedComment = await commentsCollection.findOne({ _id: result.insertedId });
+                res.send(insertedComment);
+            } catch (error) {
+                res.status(500).send({ error: error.message });
+            }
+        });
+
+        // GET: Get comments for a post
+        app.get('/comments/:postId', async (req, res) => {
+            try {
+                const comments = await commentsCollection
+                    .find({ postId: req.params.postId })
+                    .sort({ createdAt: 1 })
+                    .toArray();
+
+                res.send(comments);
+            } catch (error) {
+                res.status(500).send({ error: error.message });
+            }
+        });
+
+        // end 
+
+
+
         // ✅ GET: Get all posts
         app.get('/posts', async (req, res) => {
             const posts = await postsCollection.find().toArray();  // <-- fixed here

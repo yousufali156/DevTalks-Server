@@ -33,6 +33,7 @@ async function run() {
         const usersCollection = db.collection('users');
         const postsCollection = db.collection('posts');
         const commentsCollection = db.collection('comments');
+        const announcementCollection = db.collection('announcements');
 
         // ✅ One-time lowercase conversion of all tags
         await postsCollection.updateMany(
@@ -189,6 +190,80 @@ async function run() {
             );
             res.send(result);
         });
+
+const { ObjectId } = require('mongodb');
+
+// POST route announcement
+app.post('/announcements', async (req, res) => {
+  try {
+    const announcement = req.body;
+    const result = await announcementCollection.insertOne(announcement);
+    res.send(result);
+  } catch (error) {
+    console.error('POST announcement error:', error);
+    res.status(500).send({ message: 'Failed to post announcement' });
+  }
+});
+
+// GET route announcement
+app.get('/announcements', async (req, res) => {
+  try {
+    const result = await announcementCollection.find().toArray();
+    res.send(result);
+  } catch (error) {
+    console.error('GET announcement error:', error);
+    res.status(500).send({ message: 'Failed to get announcements' });
+  }
+});
+
+// DELETE route announcement
+app.delete('/announcements/:id', async (req, res) => {
+  const id = req.params.id;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: 'Invalid ID format' });
+  }
+
+  try {
+    const result = await announcementCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 1) {
+      res.send({ deletedCount: 1, message: 'Announcement deleted successfully' });
+    } else {
+      res.status(404).send({ message: 'Announcement not found' });
+    }
+  } catch (error) {
+    console.error('Delete error:', error);
+    res.status(500).send({ error: 'Failed to delete announcement' });
+  }
+});
+
+// PATCH route announcement (update)
+app.patch('/announcements/:id', async (req, res) => {
+  const id = req.params.id;
+  const updateData = req.body; // e.g. { title: ..., description: ... }
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: 'Invalid ID format' });
+  }
+
+  try {
+    const result = await announcementCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: updateData }
+    );
+
+    if (result.modifiedCount > 0) {
+      res.send({ modifiedCount: result.modifiedCount, message: 'Announcement updated successfully' });
+    } else {
+      res.status(404).send({ message: 'Announcement not found or data is the same' });
+    }
+  } catch (error) {
+    console.error('Update error:', error);
+    res.status(500).send({ error: 'Failed to update announcement' });
+  }
+});
+
 
 
         app.get('/comments/:postId', async (req, res) => {

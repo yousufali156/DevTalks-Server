@@ -65,6 +65,9 @@ async function run() {
         postsCollection = db.collection('posts');
         commentsCollection = db.collection('comments');
         announcementCollection = db.collection('announcements');
+        tagCollection = db.collection('tags');
+        activityLogsCollection = db.collection('activityLogs');
+
 
         // Ensure default role for users
         await usersCollection.updateMany(
@@ -110,7 +113,7 @@ async function run() {
             );
             res.send(result);
         });
-        
+
         // ✅ Unified Ban/Unban Toggle Route
         app.patch('/users/ban/:id', verifyJWT, verifyAdmin, async (req, res) => {
             const { banned } = req.body;
@@ -295,7 +298,7 @@ async function run() {
                 user.role = 'user';
                 user.banned = false;
 
-                // নতুন ইউজার যোগ করো, role default 'user'
+                // role default 'user'
                 user.role = 'user';
                 const result = await usersCollection.insertOne(user);
 
@@ -337,6 +340,13 @@ async function run() {
             });
             const insertedComment = await commentsCollection.findOne({ _id: result.insertedId });
             res.send(insertedComment);
+        });
+   
+
+        // ➕ Add comment count endpoint
+        app.get('/comments/count', verifyJWT, verifyAdmin, async (req, res) => {
+            const count = await commentsCollection.countDocuments();
+            res.send({ count });
         });
 
         app.delete('/comments/:id', async (req, res) => {
@@ -382,6 +392,162 @@ async function run() {
             const result = await postsCollection.deleteOne({ _id: new ObjectId(req.params.id) });
             res.send(result);
         });
+
+        // tags route make add
+        // ➕ POST: Add a new tag
+        app.post('/tags', verifyJWT, verifyAdmin, async (req, res) => {
+            const { name, email, photo, adminName } = req.body;
+            if (!name || !email || !adminName) {
+                return res.status(400).send({ error: 'Missing tag or admin info' });
+            }
+
+            const existing = await tagCollection.findOne({ name: { $regex: new RegExp(`^${name}$`, 'i') } });
+            if (existing) return res.status(409).send({ error: 'Tag already exists' });
+
+            const result = await tagCollection.insertOne({
+                name: name.toLowerCase(),
+                email,
+                adminName,
+                photo,
+                createdAt: new Date()
+            });
+
+            res.send(result);
+        });
+
+
+        // ✅ GET: Get all tags
+        app.get('/tags', async (req, res) => {
+            const tags = await tagCollection.find().sort({ name: 1 }).toArray();
+            res.send(tags);
+        });
+        // add tags
+        app.get('/tags', async (req, res) => {
+            const tags = await tagCollection.find().toArray();
+            res.send(tags);
+        });
+
+        // tag delete
+        app.delete('/tags/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            const result = await tagCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+            res.send(result);
+        });
+        // tag edit
+        app.patch('/tags/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            const { name } = req.body;
+            if (!name) return res.status(400).send({ error: 'Tag name required' });
+
+            const result = await tagCollection.updateOne(
+                { _id: new ObjectId(req.params.id) },
+                { $set: { name: name.toLowerCase() } }
+            );
+
+            res.send(result);
+        });
+
+        // admin/activity-logs
+
+        app.get('/admin/activity-logs', verifyJWT, verifyAdmin, async (req, res) => {
+            try {
+                const { admin, action, fromDate, toDate, page = 1, limit = 8 } = req.query;
+
+                const query = {};
+
+                if (admin) {
+                    query.$or = [
+                        { adminName: { $regex: admin, $options: 'i' } },
+                        { email: { $regex: admin, $options: 'i' } }
+                    ];
+                }
+
+                if (action) {
+                    query.actionType = { $regex: `^${action}$`, $options: 'i' };
+                }
+
+                if (fromDate || toDate) {
+                    query.timestamp = {};
+                    if (fromDate) query.timestamp.$gte = new Date(fromDate);
+                    if (toDate) query.timestamp.$lte = new Date(toDate);
+                }
+
+                const skip = (parseInt(page) - 1) * parseInt(limit);
+
+                const totalCount = await activityLogsCollection.countDocuments(query);
+                const totalPages = Math.ceil(totalCount / limit);
+
+                const logs = await activityLogsCollection
+                    .find(query)
+                    .sort({ timestamp: -1 })
+                    .skip(skip)
+                    .limit(parseInt(limit))
+                    .toArray();
+
+                res.json({ logs, totalPages, totalCount });
+            } catch (error) {
+                console.error('Error fetching admin activity logs:', error);
+                res.status(500).send({ error: 'Failed to fetch activity logs' });
+            }
+        });
+
+        // added, deleted, updated // User, Post, Comment, Tag, etc.
+        await activityLogsCollection.insertOne({
+            adminName: 'Admin Name',
+            email: 'admin@example.com',
+            actionType: 'added',
+            targetType: 'Tag',
+            targetName: 'reactjs',
+            timestamp: new Date(),
+            photo: 'admin-profile-url-or-null',
+        });
+        // ✅ Add this route inside your `run()` function, after `activityLogsCollection` is initialized
+
+        app.get('/admin/overview', verifyJWT, verifyAdmin, async (req, res) => {
+            try {
+                const [
+                    totalUsers,
+                    totalPosts,
+                    totalComments,
+                    totalTags,
+                    reportedComments,
+                    memberships,
+                    posts
+                ] = await Promise.all([
+                    usersCollection.countDocuments(),
+                    postsCollection.countDocuments(),
+                    commentsCollection.countDocuments(),
+                    tagCollection.countDocuments(),
+                    commentsCollection.countDocuments({ reported: true }),
+                    usersCollection.countDocuments({ role: 'member' }),
+                    postsCollection.find({}, { projection: { votes: 1 } }).toArray()
+                ]);
+
+                let totalUpvotes = 0;
+                let totalDownvotes = 0;
+
+                for (const post of posts) {
+                    const votes = post.votes || {};
+                    totalUpvotes += Object.values(votes).filter((v) => v === 'up').length;
+                    totalDownvotes += Object.values(votes).filter((v) => v === 'down').length;
+                }
+
+                res.send({
+                    totalUsers,
+                    totalPosts,
+                    totalComments,
+                    totalTags,
+                    reportedComments,
+                    memberships,
+                    totalUpvotes,
+                    totalDownvotes,
+                });
+            } catch (error) {
+                console.error('Error in /admin/overview:', error);
+                res.status(500).send({ error: 'Failed to fetch admin overview data' });
+            }
+        });
+
+
+
 
         // Announcements CRUD
 

@@ -1,3 +1,4 @@
+// Import necessary modules
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
@@ -5,18 +6,26 @@ const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const jwt = require('jsonwebtoken');
 const stripeLib = require('stripe');
 
+// Load environment variables from .env file
 dotenv.config();
 
+// Create Express application
 const app = express();
+// Set the port from environment variables or default to 5000
 const port = process.env.PORT || 5000;
 
+// Use CORS middleware for cross-origin requests
 app.use(cors());
+// Use Express's built-in middleware to parse JSON request bodies
 app.use(express.json());
 
+// Initialize Stripe with your secret key
 const stripe = stripeLib(process.env.STRIPE_SECRET_KEY);
 
+// Set MongoDB connection URI
 const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.mr3w9gn.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
 
+// Create a new MongoClient with ServerApiVersion.v1
 const client = new MongoClient(uri, {
     serverApi: {
         version: ServerApiVersion.v1,
@@ -25,189 +34,249 @@ const client = new MongoClient(uri, {
     }
 });
 
+// Set the database name
 const dbName = 'DevTalks';
 
-// Global collections to use inside middleware and routes
+// Declare global collection variables to be initialized after database connection
 let usersCollection;
 let postsCollection;
 let commentsCollection;
 let announcementCollection;
+let tagCollection;
+let paymentsCollection;
+let cancellationRequestsCollection;
 
 // ✅ Middleware: verifyJWT
+// This middleware verifies the JWT token from the request header.
 const verifyJWT = (req, res, next) => {
+    // Get the authorization header
     const authHeader = req.headers.authorization;
+    // If no authorization header, send 401 Unauthorized
     if (!authHeader) return res.status(401).send('Unauthorized');
 
+    // Extract the token from the header (e.g., "Bearer YOUR_TOKEN")
     const token = authHeader.split(' ')[1];
+    // Verify the JWT token using the secret key
     jwt.verify(token, process.env.JWT_SECRET_KEY, (err, decoded) => {
+        // If verification fails, send 403 Forbidden
         if (err) return res.status(403).send('Forbidden');
+        // Attach decoded user data (payload) to the request object
         req.user = decoded;
+        // Proceed to the next middleware or route handler
         next();
     });
 };
 
 // ✅ Middleware: verifyAdmin
+// This middleware checks if the authenticated user is an admin.
 const verifyAdmin = async (req, res, next) => {
+    // Find the user in the database using the email from the JWT token (req.user.email)
     const user = await usersCollection.findOne({ email: req.user.email });
+    // If the user's role is not 'admin', send 403 Forbidden
     if (user?.role !== 'admin') {
         return res.status(403).send({ message: 'Forbidden: Admin only' });
     }
+    // If the user is an admin, proceed to the next middleware or route handler
     next();
 };
 
+// Asynchronous function to connect to the database and set up all routes
 async function run() {
     try {
+        // Connect the client to the MongoDB server
         await client.connect();
+        // Get the database object by its name
         const db = client.db(dbName);
 
-        // Assign collections to global variables
+        // Assign MongoDB collections to global variables for easy access
         usersCollection = db.collection('users');
         postsCollection = db.collection('posts');
         commentsCollection = db.collection('comments');
         announcementCollection = db.collection('announcements');
         tagCollection = db.collection('tags');
-        activityLogsCollection = db.collection('activityLogs');
+        paymentsCollection = db.collection('payments');
+        cancellationRequestsCollection = db.collection('cancellationRequests'); // Initialize the new collection
 
-
-        // Ensure default role for users
+        // Ensure all existing users have a default 'role' of 'user' if not already set
+        // This is a one-time operation or runs on startup to clean up data.
         await usersCollection.updateMany(
             { role: { $exists: false } },
             { $set: { role: 'user' } }
         );
 
-        // Routes
+        // --- API Routes ---
 
-        // Admin stats (protected route)
-        app.get('/admin/stats', verifyJWT, verifyAdmin, async (req, res) => {
-            const userCount = await usersCollection.countDocuments();
-            const postCount = await postsCollection.countDocuments();
-            res.send({ users: userCount, posts: postCount });
+        // PATCH: Update user profile (name + photo)
+        // Protected by verifyJWT to ensure only authenticated users can update their profile.
+        app.patch('/users/update-profile', verifyJWT, async (req, res) => {
+            try {
+                // Get user email from the decoded JWT token
+                const email = req.user.email;
+                // Extract name and photo from the request body
+                const { name, photo } = req.body;
+
+                // Validate required fields: email must be present, and at least name or photo must be provided
+                if (!email || (!name && !photo)) {
+                    return res.status(400).send({ message: 'Missing required fields' });
+                }
+
+                // Prepare an object with fields to update
+                const updateFields = {};
+                if (name) updateFields.name = name;
+                if (photo) updateFields.photo = photo;
+
+                // Update the user document in the database based on their email
+                const result = await usersCollection.updateOne(
+                    { email },
+                    { $set: updateFields }
+                );
+
+                // If no user was found or no changes were made (modifiedCount is 0)
+                if (result.modifiedCount === 0) {
+                    return res.status(404).send({ message: 'User not found or nothing changed' });
+                }
+
+                // Send a success response with a message and the count of modified documents
+                res.send({ message: 'Profile updated', modifiedCount: result.modifiedCount });
+            } catch (error) {
+                // Log the error and send a 500 Internal Server Error response
+                console.error('Error updating profile:', error);
+                res.status(500).send({ message: 'Internal server error' });
+            }
         });
 
-        // Make user admin (protected route)
+        // GET: Admin statistics (total users, total posts)
+        // Protected by verifyJWT and verifyAdmin to ensure only authenticated admins can access.
+        app.get('/admin/stats', verifyJWT, verifyAdmin, async (req, res) => {
+            const userCount = await usersCollection.countDocuments(); // Count all users
+            const postCount = await postsCollection.countDocuments(); // Count all posts
+            res.send({ users: userCount, posts: postCount }); // Send counts as response
+        });
+
+        // PATCH: Make a user an admin
+        // Protected by verifyJWT and verifyAdmin.
         app.patch('/users/admin/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            // Update the user's role to 'admin' using their MongoDB ObjectId
             const result = await usersCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
                 { $set: { role: 'admin' } }
             );
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
-
+        // GET: Get user role by email
+        // Public route, but could be protected if roles are sensitive.
         app.get('/users/:email/role', async (req, res) => {
             const email = req.params.email;
-            const user = await usersCollection.findOne({ email: email });
+            const user = await usersCollection.findOne({ email: email }); // Find user by email
             if (user) {
-                res.send({ role: user.role || 'user' });
+                res.send({ role: user.role || 'user' }); // Send user's role or default to 'user'
             } else {
-                res.status(404).send({ role: 'user' });
+                res.status(404).send({ role: 'user' }); // If user not found, default to 'user' role
             }
         });
 
-
-        // 🛡️ Remove Admin
+        // PATCH: Remove admin role from a user
+        // Protected by verifyJWT and verifyAdmin.
         app.patch('/users/remove-admin/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            // Update the user's role to 'user' using their MongoDB ObjectId
             const result = await usersCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
                 { $set: { role: 'user' } }
             );
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
-        // ✅ Unified Ban/Unban Toggle Route
+        // PATCH: Toggle user ban status (ban/unban)
+        // Protected by verifyJWT and verifyAdmin.
         app.patch('/users/ban/:id', verifyJWT, verifyAdmin, async (req, res) => {
-            const { banned } = req.body;
+            const { banned } = req.body; // Get the boolean 'banned' status from request body
 
+            // Validate 'banned' status
             if (typeof banned !== 'boolean') {
                 return res.status(400).send({ error: 'Missing or invalid banned status' });
             }
 
+            // Update the user's 'banned' status
             const result = await usersCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
                 { $set: { banned } }
             );
 
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
-
-
-        // Upgrade user to member (protected route)
-        app.patch('/users/upgrade/:uid', verifyJWT, async (req, res) => {
-            const result = await usersCollection.updateOne(
-                { uid: req.params.uid },
-                { $set: { role: 'member' } }
-            );
-            if (result.modifiedCount === 0) {
-                return res.status(404).json({ error: 'User not found or already a member' });
-            }
-            res.json({ message: 'User upgraded to member' });
-        });
-
-        // Login & generate JWT (public)
+        // POST: Generate JWT token for a user upon login/registration
+        // This route is public as it's part of the authentication flow.
         app.post('/jwt', (req, res) => {
-            const user = req.body;
-
+            const user = req.body; // Get user data from request body
+            // Sign a new JWT token with user data and a secret key, expiring in 7 days
             const token = jwt.sign(user, process.env.JWT_SECRET_KEY, {
                 expiresIn: '7d',
             });
-
-            res.send({ token });
+            res.send({ token }); // Send the generated token
         });
 
-        // One-time lowercase conversion of all tags
+        // One-time operation: Convert all existing post tags to lowercase
+        // This ensures consistency in tag data.
         await postsCollection.updateMany(
             {},
             [{ $set: { tag: { $toLower: "$tag" } } }]
         );
 
-        // Get posts with optional tag filter
+        // GET: Retrieve posts with optional tag filter
         app.get('/posts', async (req, res) => {
             try {
-                const { tag } = req.query;
+                const { tag } = req.query; // Get tag from query parameters
+                // Build query object: if tag exists, use regex for case-insensitive match; otherwise, empty query
                 const query = tag ? { tag: { $regex: new RegExp(`^${tag}$`, 'i') } } : {};
+                // Find posts, sort by creation date (newest first), and convert to array
                 const posts = await postsCollection.find(query).sort({ createdAt: -1 }).toArray();
-                res.json(posts);
+                res.json(posts); // Send posts as JSON
             } catch (err) {
-                res.status(500).json({ error: err.message });
+                res.status(500).json({ error: err.message }); // Handle server errors
             }
         });
 
-        // Get tag counts
+        // GET: Get counts of each tag used in posts
         app.get('/posts/tag-counts', async (req, res) => {
             try {
+                // Aggregate posts to group by tag and count documents in each group
                 const result = await postsCollection.aggregate([
                     { $group: { _id: '$tag', count: { $sum: 1 } } }
                 ]).toArray();
 
                 const counts = {};
+                // Format results into a key-value pair object (tag: count)
                 result.forEach(item => {
                     counts[item._id.toLowerCase()] = item.count;
                 });
 
-                res.json(counts);
+                res.json(counts); // Send tag counts as JSON
             } catch (err) {
-                res.status(500).json({ error: err.message });
+                res.status(500).json({ error: err.message }); // Handle server errors
             }
         });
 
-        // Get my posts
+        // GET: Get posts by a specific user (identified by email or UID)
         app.get('/myposts/:identifier', async (req, res) => {
-            const identifier = req.params.identifier;
+            const identifier = req.params.identifier; // Get identifier from URL parameters
+            // Find posts where authorEmail or authorUID matches the identifier
             const result = await postsCollection.find({
                 $or: [
                     { authorEmail: identifier },
                     { authorUID: identifier }
                 ]
             }).toArray();
-            res.send(result);
+            res.send(result); // Send the found posts
         });
 
-        // Create new post
+        // POST: Create a new post
         app.post('/posts', async (req, res) => {
-            const post = req.body;
-            const identifier = post.authorEmail || post.authorUID;
+            const post = req.body; // Get post data from request body
+            const identifier = post.authorEmail || post.authorUID; // Determine user identifier
 
+            // Count existing posts by the user
             const userPosts = await postsCollection.countDocuments({
                 $or: [
                     { authorEmail: identifier },
@@ -215,58 +284,67 @@ async function run() {
                 ]
             });
 
+            // Implement post limit: if user has 5 or more posts and is not a 'member', deny creation
             if (userPosts >= 5 && post.role !== 'member') {
                 return res.status(403).send({ message: 'Post limit reached' });
             }
 
-            const result = await postsCollection.insertOne(post);
-            res.send(result);
+            const result = await postsCollection.insertOne(post); // Insert the new post
+            res.send(result); // Send the insert result
         });
 
-        // Get single post by ID
+        // GET: Get a single post by its ID
         app.get('/posts/:id', async (req, res) => {
             try {
+                // Find a post by its MongoDB ObjectId
                 const post = await postsCollection.findOne({ _id: new ObjectId(req.params.id) });
-                if (!post) return res.status(404).send({ error: 'Post not found' });
+                if (!post) return res.status(404).send({ error: 'Post not found' }); // If post not found
 
+                // Calculate upvote and downvote counts from the 'votes' object
                 post.upVote = Object.values(post.votes || {}).filter(v => v === 'up').length;
                 post.downVote = Object.values(post.votes || {}).filter(v => v === 'down').length;
 
-                res.send(post);
+                res.send(post); // Send the post data
             } catch (error) {
-                res.status(500).send({ error: error.message });
+                res.status(500).send({ error: error.message }); // Handle server errors
             }
         });
 
-        // Vote on post
+        // PATCH: Vote on a post (upvote/downvote)
         app.patch('/posts/vote/:id', async (req, res) => {
-            const { id } = req.params;
-            const { userId, voteType } = req.body;
+            const { id } = req.params; // Post ID from URL parameters
+            const { userId, voteType } = req.body; // User ID and vote type from request body
 
+            // Validate vote data
             if (!userId || !['up', 'down'].includes(voteType)) {
                 return res.status(400).send({ error: 'Invalid vote data' });
             }
 
+            // Find the post by ID
             const post = await postsCollection.findOne({ _id: new ObjectId(id) });
             if (!post) return res.status(404).send({ error: 'Post not found' });
 
-            const votes = post.votes || {};
-            const currentVote = votes[userId];
+            const votes = post.votes || {}; // Get current votes or initialize empty object
+            const currentVote = votes[userId]; // Get user's current vote
 
+            // Toggle vote: if current vote is same as new vote, remove it; otherwise, set new vote
             if (currentVote === voteType) {
                 delete votes[userId];
             } else {
                 votes[userId] = voteType;
             }
 
+            // Update the post with the new votes object
             await postsCollection.updateOne(
                 { _id: new ObjectId(id) },
                 { $set: { votes } }
             );
 
+            // Recalculate upvote and downvote counts
             const upVoteCount = Object.values(votes).filter(v => v === 'up').length;
             const downVoteCount = Object.values(votes).filter(v => v === 'down').length;
 
+            // Send updated vote counts and user's current vote
             res.send({
                 upVote: upVoteCount,
                 downVote: downVoteCount,
@@ -274,243 +352,196 @@ async function run() {
             });
         });
 
-
-        // ✅ Get all users
+        // GET: Retrieve all users
+        // Protected by verifyJWT and verifyAdmin.
         app.get('/users', verifyJWT, verifyAdmin, async (req, res) => {
-            const users = await usersCollection.find().toArray();
-            res.send(users);
+            const users = await usersCollection.find().toArray(); // Find all users
+            res.send(users); // Send all users
         });
 
-        // POST /users - New user MongoDB add
+        // POST: Register a new user
+        // This is the single route for user registration, setting default membership.
         app.post('/users', async (req, res) => {
             try {
-                const user = req.body;
+                const user = req.body; // Get user data from request body
                 if (!user.email) {
                     return res.status(400).send({ message: 'Email is required' });
                 }
 
-                // existingUser
+                // Check if user already exists with the given email
                 const existingUser = await usersCollection.findOne({ email: user.email });
                 if (existingUser) {
                     return res.status(409).send({ message: 'User already exists' });
                 }
 
+                // Set default properties for a new user
                 user.role = 'user';
                 user.banned = false;
+                user.membership = 'bronze'; // Default membership set to 'bronze'
+                user.membershipStatus = 'active'; // Default membership status
 
-                // role default 'user'
-                user.role = 'user';
-                const result = await usersCollection.insertOne(user);
-
-                res.status(201).send(result);
+                const result = await usersCollection.insertOne(user); // Insert the new user
+                res.status(201).send(result); // Send success response
             } catch (error) {
                 console.error('POST /users error:', error);
                 res.status(500).send({ message: 'Internal Server Error' });
             }
         });
 
-
-        // GET /users/:email - get user by email
+        // GET: Get a user by email
         app.get('/users/:email', async (req, res) => {
             try {
-                const email = req.params.email;
-                const user = await usersCollection.findOne({ email: email });
+                const email = req.params.email; // Get email from URL parameters
+                const user = await usersCollection.findOne({ email }); // Find user by email
                 if (!user) {
                     return res.status(404).send({ message: 'User not found' });
                 }
-                res.send(user);
+                res.send(user); // Send user data (including membership, status, dates)
             } catch (error) {
                 console.error(error);
                 res.status(500).send({ message: 'Server error' });
             }
         });
 
-
-        // Comments CRUD and report routes (you already have them correct)
-
+        // POST: Add a new comment
         app.post('/comments', async (req, res) => {
-            const comment = req.body;
+            const comment = req.body; // Get comment data from request body
             if (!comment.postId || !comment.text) {
                 return res.status(400).send({ error: 'Missing comment data' });
             }
 
+            // Insert new comment with a creation timestamp
             const result = await commentsCollection.insertOne({
                 ...comment,
                 createdAt: new Date(),
             });
+            // Retrieve the inserted comment to send back with its _id
             const insertedComment = await commentsCollection.findOne({ _id: result.insertedId });
             res.send(insertedComment);
         });
-   
 
-        // ➕ Add comment count endpoint
+        // GET: Get total comment count
+        // Protected by verifyJWT and verifyAdmin.
         app.get('/comments/count', verifyJWT, verifyAdmin, async (req, res) => {
-            const count = await commentsCollection.countDocuments();
-            res.send({ count });
+            const count = await commentsCollection.countDocuments(); // Count all comments
+            res.send({ count }); // Send the count
         });
 
+        // DELETE: Delete a comment by ID
         app.delete('/comments/:id', async (req, res) => {
             try {
-                const result = await commentsCollection.deleteOne({ _id: new ObjectId(req.params.id) });
-                res.send(result);
+                const result = await commentsCollection.deleteOne({ _id: new ObjectId(req.params.id) }); // Delete by ID
+                res.send(result); // Send the delete result
             } catch (err) {
-                res.status(500).send({ error: err.message });
+                res.status(500).send({ error: err.message }); // Handle server errors
             }
         });
 
+        // PATCH: Restore a reported comment (set reported to false and unset feedback)
         app.patch('/comments/restore/:id', async (req, res) => {
             const result = await commentsCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
-                { $set: { reported: false }, $unset: { feedback: "", reportedAt: "" } }
+                { $set: { reported: false }, $unset: { feedback: "", reportedAt: "" } } // Update fields
             );
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
+        // PATCH: Report a comment (set reported to true and add feedback)
         app.patch('/comments/report/:id', async (req, res) => {
             const result = await commentsCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
-                { $set: { reported: true, feedback: req.body.feedback } }
+                { $set: { reported: true, feedback: req.body.feedback } } // Update fields
             );
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
+        // GET: Get comments for a specific post
         app.get('/comments/:postId', async (req, res) => {
             const comments = await commentsCollection
-                .find({ postId: req.params.postId })
-                .sort({ createdAt: 1 })
+                .find({ postId: req.params.postId }) // Find comments by postId
+                .sort({ createdAt: 1 }) // Sort by creation date (oldest first)
                 .toArray();
-            res.send(comments);
+            res.send(comments); // Send the comments
         });
 
+        // GET: Get all reported comments
         app.get('/reported-comments', async (req, res) => {
-            const reported = await commentsCollection.find({ reported: true }).toArray();
-            res.json(reported);
+            const reported = await commentsCollection.find({ reported: true }).toArray(); // Find all reported comments
+            res.json(reported); // Send reported comments as JSON
         });
 
-        // Posts delete
+        // DELETE: Delete a post by ID
         app.delete('/posts/:id', async (req, res) => {
-            const result = await postsCollection.deleteOne({ _id: new ObjectId(req.params.id) });
-            res.send(result);
+            const result = await postsCollection.deleteOne({ _id: new ObjectId(req.params.id) }); // Delete by ID
+            res.send(result); // Send the delete result
         });
 
-        // tags route make add
-        // ➕ POST: Add a new tag
+        // POST: Add a new tag
+        // Protected by verifyJWT and verifyAdmin.
         app.post('/tags', verifyJWT, verifyAdmin, async (req, res) => {
-            const { name, email, photo, adminName } = req.body;
+            const { name, email, photo, adminName } = req.body; // Get tag and admin info
             if (!name || !email || !adminName) {
                 return res.status(400).send({ error: 'Missing tag or admin info' });
             }
 
+            // Check if tag already exists (case-insensitive)
             const existing = await tagCollection.findOne({ name: { $regex: new RegExp(`^${name}$`, 'i') } });
             if (existing) return res.status(409).send({ error: 'Tag already exists' });
 
+            // Insert new tag with creation timestamp
             const result = await tagCollection.insertOne({
-                name: name.toLowerCase(),
+                name: name.toLowerCase(), // Store tag name in lowercase
                 email,
                 adminName,
                 photo,
                 createdAt: new Date()
             });
 
-            res.send(result);
+            res.send(result); // Send the insert result
         });
 
-
-        // ✅ GET: Get all tags
+        // GET: Get all tags
         app.get('/tags', async (req, res) => {
-            const tags = await tagCollection.find().sort({ name: 1 }).toArray();
-            res.send(tags);
-        });
-        // add tags
-        app.get('/tags', async (req, res) => {
-            const tags = await tagCollection.find().toArray();
-            res.send(tags);
+            const tags = await tagCollection.find().sort({ name: 1 }).toArray(); // Find all tags, sort by name
+            res.send(tags); // Send all tags
         });
 
-        // tag delete
+        // DELETE: Delete a tag by ID
+        // Protected by verifyJWT and verifyAdmin.
         app.delete('/tags/:id', verifyJWT, verifyAdmin, async (req, res) => {
-            const result = await tagCollection.deleteOne({ _id: new ObjectId(req.params.id) });
-            res.send(result);
+            const result = await tagCollection.deleteOne({ _id: new ObjectId(req.params.id) }); // Delete by ID
+            res.send(result); // Send the delete result
         });
-        // tag edit
+
+        // PATCH: Edit a tag by ID
+        // Protected by verifyJWT and verifyAdmin.
         app.patch('/tags/:id', verifyJWT, verifyAdmin, async (req, res) => {
-            const { name } = req.body;
+            const { name } = req.body; // Get new tag name
             if (!name) return res.status(400).send({ error: 'Tag name required' });
 
+            // Update tag name to lowercase
             const result = await tagCollection.updateOne(
                 { _id: new ObjectId(req.params.id) },
                 { $set: { name: name.toLowerCase() } }
             );
 
-            res.send(result);
+            res.send(result); // Send the update result
         });
 
-        // admin/activity-logs
-
-        app.get('/admin/activity-logs', verifyJWT, verifyAdmin, async (req, res) => {
-            try {
-                const { admin, action, fromDate, toDate, page = 1, limit = 8 } = req.query;
-
-                const query = {};
-
-                if (admin) {
-                    query.$or = [
-                        { adminName: { $regex: admin, $options: 'i' } },
-                        { email: { $regex: admin, $options: 'i' } }
-                    ];
-                }
-
-                if (action) {
-                    query.actionType = { $regex: `^${action}$`, $options: 'i' };
-                }
-
-                if (fromDate || toDate) {
-                    query.timestamp = {};
-                    if (fromDate) query.timestamp.$gte = new Date(fromDate);
-                    if (toDate) query.timestamp.$lte = new Date(toDate);
-                }
-
-                const skip = (parseInt(page) - 1) * parseInt(limit);
-
-                const totalCount = await activityLogsCollection.countDocuments(query);
-                const totalPages = Math.ceil(totalCount / limit);
-
-                const logs = await activityLogsCollection
-                    .find(query)
-                    .sort({ timestamp: -1 })
-                    .skip(skip)
-                    .limit(parseInt(limit))
-                    .toArray();
-
-                res.json({ logs, totalPages, totalCount });
-            } catch (error) {
-                console.error('Error fetching admin activity logs:', error);
-                res.status(500).send({ error: 'Failed to fetch activity logs' });
-            }
-        });
-
-        // added, deleted, updated // User, Post, Comment, Tag, etc.
-        await activityLogsCollection.insertOne({
-            adminName: 'Admin Name',
-            email: 'admin@example.com',
-            actionType: 'added',
-            targetType: 'Tag',
-            targetName: 'reactjs',
-            timestamp: new Date(),
-            photo: 'admin-profile-url-or-null',
-        });
-        // ✅ Add this route inside your `run()` function, after `activityLogsCollection` is initialized
-
+        // GET: Admin Overview Dashboard data
+        // Protected by verifyJWT and verifyAdmin.
         app.get('/admin/overview', verifyJWT, verifyAdmin, async (req, res) => {
             try {
+                // Fetch various counts and data concurrently using Promise.all
                 const [
                     totalUsers,
                     totalPosts,
                     totalComments,
                     totalTags,
                     reportedComments,
-                    memberships,
-                    posts
+                    memberships, // Counts users with 'member' role
+                    totalPayments, // Counts all payment transactions
+                    posts // Fetch all posts to calculate upvotes/downvotes
                 ] = await Promise.all([
                     usersCollection.countDocuments(),
                     postsCollection.countDocuments(),
@@ -518,25 +549,29 @@ async function run() {
                     tagCollection.countDocuments(),
                     commentsCollection.countDocuments({ reported: true }),
                     usersCollection.countDocuments({ role: 'member' }),
-                    postsCollection.find({}, { projection: { votes: 1 } }).toArray()
+                    paymentsCollection.countDocuments(), // Get total count of payments
+                    postsCollection.find({}, { projection: { votes: 1 } }).toArray() // Only fetch votes field
                 ]);
 
                 let totalUpvotes = 0;
                 let totalDownvotes = 0;
 
+                // Calculate total upvotes and downvotes from all posts
                 for (const post of posts) {
                     const votes = post.votes || {};
                     totalUpvotes += Object.values(votes).filter((v) => v === 'up').length;
                     totalDownvotes += Object.values(votes).filter((v) => v === 'down').length;
                 }
 
+                // Send all overview data
                 res.send({
                     totalUsers,
                     totalPosts,
                     totalComments,
                     totalTags,
                     reportedComments,
-                    memberships,
+                    memberships, // Number of users with 'member' role
+                    totalPayments, // Total count of all payment transactions
                     totalUpvotes,
                     totalDownvotes,
                 });
@@ -546,43 +581,41 @@ async function run() {
             }
         });
 
-
-
-
-        // Announcements CRUD
-
+        // POST: Add a new announcement
         app.post('/announcements', async (req, res) => {
             try {
-                const announcement = req.body;
-                const result = await announcementCollection.insertOne(announcement);
-                res.send(result);
+                const announcement = req.body; // Get announcement data
+                const result = await announcementCollection.insertOne(announcement); // Insert announcement
+                res.send(result); // Send result
             } catch (error) {
                 console.error('POST announcement error:', error);
                 res.status(500).send({ message: 'Failed to post announcement' });
             }
         });
 
+        // GET: Get all announcements
         app.get('/announcements', async (req, res) => {
             try {
-                const result = await announcementCollection.find().toArray();
-                res.send(result);
+                const result = await announcementCollection.find().toArray(); // Find all announcements
+                res.send(result); // Send results
             } catch (error) {
                 console.error('GET announcement error:', error);
                 res.status(500).send({ message: 'Failed to get announcements' });
             }
         });
 
+        // DELETE: Delete an announcement by ID
         app.delete('/announcements/:id', async (req, res) => {
-            const id = req.params.id;
+            const id = req.params.id; // Get ID from URL parameters
 
-            if (!ObjectId.isValid(id)) {
+            if (!ObjectId.isValid(id)) { // Validate ID format
                 return res.status(400).send({ message: 'Invalid ID format' });
             }
 
             try {
-                const result = await announcementCollection.deleteOne({ _id: new ObjectId(id) });
+                const result = await announcementCollection.deleteOne({ _id: new ObjectId(id) }); // Delete by ID
 
-                if (result.deletedCount === 1) {
+                if (result.deletedCount === 1) { // Check if document was deleted
                     res.send({ deletedCount: 1, message: 'Announcement deleted successfully' });
                 } else {
                     res.status(404).send({ message: 'Announcement not found' });
@@ -593,21 +626,22 @@ async function run() {
             }
         });
 
+        // PATCH: Update an announcement by ID
         app.patch('/announcements/:id', async (req, res) => {
-            const id = req.params.id;
-            const updateData = req.body;
+            const id = req.params.id; // Get ID from URL parameters
+            const updateData = req.body; // Get update data from request body
 
-            if (!ObjectId.isValid(id)) {
+            if (!ObjectId.isValid(id)) { // Validate ID format
                 return res.status(400).send({ message: 'Invalid ID format' });
             }
 
             try {
                 const result = await announcementCollection.updateOne(
                     { _id: new ObjectId(id) },
-                    { $set: updateData }
+                    { $set: updateData } // Set new data
                 );
 
-                if (result.modifiedCount > 0) {
+                if (result.modifiedCount > 0) { // Check if document was modified
                     res.send({ modifiedCount: result.modifiedCount, message: 'Announcement updated successfully' });
                 } else {
                     res.status(404).send({ message: 'Announcement not found or data is the same' });
@@ -618,43 +652,307 @@ async function run() {
             }
         });
 
-        // Payment intent creation with Stripe
+        // POST: Create a payment intent with Stripe
         app.post('/create-payment-intent', async (req, res) => {
-            const { amount, email, uid } = req.body;
+            const { amount, email, uid } = req.body; // Get amount, email, uid from request body
 
+            // Validate amount and user info
             if (!amount || typeof amount !== 'number' || amount <= 0) {
                 return res.status(400).json({ error: 'Invalid amount' });
             }
-
             if (!uid || !email) {
                 return res.status(400).json({ error: 'User info missing' });
             }
 
             try {
+                // Create a payment intent using Stripe API
                 const paymentIntent = await stripe.paymentIntents.create({
                     amount,
                     currency: 'usd',
-                    metadata: { email, uid },
+                    metadata: { email, uid }, // Attach metadata for tracking
                 });
 
-                res.json({ clientSecret: paymentIntent.client_secret });
+                res.json({ clientSecret: paymentIntent.client_secret }); // Send client secret to frontend
             } catch (error) {
                 console.error('Error creating payment intent:', error);
                 res.status(500).json({ error: error.message });
             }
         });
 
-        // Base route
+        // PATCH: Upgrade user membership
+        // Protected by verifyJWT.
+        app.patch('/users/upgrade-membership/:id', verifyJWT, async (req, res) => {
+            const id = req.params.id; // User ID from URL parameters
+            const membership = req.body.membership; // New membership plan from request body
+
+            try {
+                // Validate if the ID is a valid MongoDB ObjectId
+                if (!ObjectId.isValid(id)) {
+                    return res.status(400).json({ message: "Invalid User ID format" });
+                }
+
+                const now = new Date();
+                const expiryDate = new Date(now);
+                // Set expiry date to 1 month from now for simplicity. Adjust as needed.
+                expiryDate.setMonth(expiryDate.getMonth() + 1);
+
+                const updateFields = {
+                    membership: membership,
+                    upgradeDate: now, // Store the upgrade date
+                    membershipExpiryDate: expiryDate, // Store the expiry date
+                    membershipStatus: 'active' // Set status to active upon successful upgrade
+                };
+
+                // Update the user's membership in the database
+                const result = await usersCollection.updateOne(
+                    { _id: new ObjectId(id) },
+                    { $set: updateFields }
+                );
+
+                // Check if any user was matched and updated
+                if (result.matchedCount === 0) {
+                    return res.status(404).json({ message: "User not found or membership already updated" });
+                }
+
+                res.send({ message: "Membership updated" }); // Send success message
+            } catch (err) {
+                console.error('Error upgrading membership:', err);
+                res.status(500).json({ error: "Failed to update membership" });
+            }
+        });
+
+        // POST: Log payment history
+        // Protected by verifyJWT.
+        app.post('/payments', verifyJWT, async (req, res) => {
+            const { email, uid, plan, amount, transactionId, paymentDate } = req.body; // Get payment details
+            try {
+                // Insert payment record into payments collection
+                const result = await paymentsCollection.insertOne({
+                    email,
+                    uid,
+                    plan,
+                    amount,
+                    transactionId,
+                    paymentDate,
+                    createdAt: new Date(), // Add server-side timestamp for record creation
+                });
+                res.send(result); // Send insert result
+            } catch (err) {
+                console.error('Error logging payment:', err);
+                res.status(500).send({ error: 'Failed to log payment' });
+            }
+        });
+
+        // GET: Get payment history for a specific user
+        // Protected by verifyJWT to ensure users can only view their own history.
+        app.get('/payments/history/:email', verifyJWT, async (req, res) => {
+            try {
+                const userEmail = req.params.email; // Get email from URL parameters
+                // Ensure the authenticated user (from JWT) is requesting their own history
+                if (req.user.email !== userEmail) {
+                    return res.status(403).send({ message: 'Forbidden: You can only view your own payment history.' });
+                }
+
+                // Find all payment records for the given email, sorted by paymentDate descending
+                const payments = await paymentsCollection.find({ email: userEmail })
+                                                        .sort({ paymentDate: -1 })
+                                                        .toArray();
+                res.send(payments); // Send payment history
+            } catch (error) {
+                console.error('Error fetching payment history:', error);
+                res.status(500).send({ message: 'Failed to fetch payment history.' });
+            }
+        });
+
+        // GET: Admin gets all payment history
+        // Protected by verifyJWT and verifyAdmin.
+        app.get('/admin/all-payments', verifyJWT, verifyAdmin, async (req, res) => {
+            try {
+                // Find all payment records, sorted by paymentDate descending
+                const allPayments = await paymentsCollection.find()
+                                                            .sort({ paymentDate: -1 })
+                                                            .toArray();
+                res.send(allPayments); // Send all payment records
+            } catch (error) {
+                console.error('Error fetching all payments history for admin:', error);
+                res.status(500).send({ message: 'Failed to fetch all payments history.' });
+            }
+        });
+
+        // --- Membership Cancellation Routes ---
+
+        // POST: User requests membership cancellation
+        // Protected by verifyJWT.
+        app.post('/membership/cancel-request', verifyJWT, async (req, res) => {
+            const { userId, userEmail, currentMembershipPlan, reason } = req.body; // Get request details
+
+            // Basic validation for required fields
+            if (!userId || !userEmail || !currentMembershipPlan) {
+                return res.status(400).send({ message: 'Missing required fields for cancellation request.' });
+            }
+
+            // Ensure the requesting user (from JWT) matches the user in the request body
+            if (req.user.email !== userEmail) {
+                return res.status(403).send({ message: 'Forbidden: You can only request cancellation for your own account.' });
+            }
+
+            try {
+                // Check if there's an existing pending request for this user to prevent duplicates
+                const existingRequest = await cancellationRequestsCollection.findOne({
+                    userId: userId,
+                    status: 'pending'
+                });
+
+                if (existingRequest) {
+                    return res.status(409).send({ message: 'A pending cancellation request already exists for this user.' });
+                }
+
+                // Create a new cancellation request document
+                const result = await cancellationRequestsCollection.insertOne({
+                    userId,
+                    userEmail,
+                    currentMembershipPlan,
+                    reason: reason || 'No reason provided', // Use provided reason or default
+                    requestDate: new Date(), // Timestamp of the request
+                    status: 'pending', // Initial status is pending admin review
+                    adminNotes: '', // Field for admin notes
+                    refundAmount: 0, // Field for refund amount
+                    processedBy: null, // Admin who processed the request
+                    processedDate: null, // Date when the request was processed
+                });
+
+                // Update user's membership status to 'pending_cancellation' in usersCollection
+                // This can be used by frontend to show pending status and disable further upgrades.
+                await usersCollection.updateOne(
+                    { _id: new ObjectId(userId) },
+                    { $set: { membershipStatus: 'pending_cancellation' } }
+                );
+
+                res.status(201).send({ message: 'Cancellation request submitted successfully.', insertedId: result.insertedId });
+            } catch (error) {
+                console.error('Error submitting cancellation request:', error);
+                res.status(500).send({ message: 'Failed to submit cancellation request.' });
+            }
+        });
+
+        // GET: Admin gets all cancellation requests
+        // Protected by verifyJWT and verifyAdmin.
+        app.get('/admin/cancellation-requests', verifyJWT, verifyAdmin, async (req, res) => {
+            try {
+                // Find all cancellation requests, sorted by request date (newest first)
+                const requests = await cancellationRequestsCollection.find().sort({ requestDate: -1 }).toArray();
+                res.send(requests); // Send requests
+            } catch (error) {
+                console.error('Error fetching cancellation requests:', error);
+                res.status(500).send({ message: 'Failed to fetch cancellation requests.' });
+            }
+        });
+
+        // PATCH: Admin processes a cancellation request (refund/deny)
+        // Protected by verifyJWT and verifyAdmin.
+        app.patch('/admin/cancellation-requests/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            const requestId = req.params.id; // Request ID from URL parameters
+            const { status, adminNotes, refundAmount } = req.body; // New status, notes, and refund amount
+
+            // Validate request ID format
+            if (!ObjectId.isValid(requestId)) {
+                return res.status(400).send({ message: 'Invalid Request ID format.' });
+            }
+
+            // Validate status: must be 'refunded' or 'denied'
+            if (!['refunded', 'denied'].includes(status)) {
+                return res.status(400).send({ message: 'Invalid status provided. Must be "refunded" or "denied".' });
+            }
+
+            try {
+                const updateFields = {
+                    status,
+                    adminNotes: adminNotes || '', // Use provided notes or empty string
+                    processedBy: req.user.email, // Store the email of the admin who processed it
+                    processedDate: new Date(), // Timestamp of processing
+                };
+
+                // If status is 'refunded', validate and set refund amount
+                if (status === 'refunded' && typeof refundAmount === 'number' && refundAmount >= 0) {
+                    updateFields.refundAmount = refundAmount;
+                } else if (status === 'refunded' && (typeof refundAmount !== 'number' || refundAmount < 0)) {
+                    return res.status(400).send({ message: 'Refund amount is required and must be a non-negative number for refunded status.' });
+                }
+
+                // Update the cancellation request document
+                const result = await cancellationRequestsCollection.updateOne(
+                    { _id: new ObjectId(requestId) },
+                    { $set: updateFields }
+                );
+
+                if (result.matchedCount === 0) {
+                    return res.status(404).send({ message: 'Cancellation request not found.' });
+                }
+
+                // If the request is 'refunded', downgrade the user's membership and update status
+                if (status === 'refunded') {
+                    const cancellationRequest = await cancellationRequestsCollection.findOne({ _id: new ObjectId(requestId) });
+                    if (cancellationRequest && cancellationRequest.userId) {
+                        await usersCollection.updateOne(
+                            { _id: new ObjectId(cancellationRequest.userId) },
+                            { $set: { membership: 'bronze', membershipStatus: 'cancelled', membershipExpiryDate: new Date() } } // Revert to bronze, set status to cancelled, update expiry
+                        );
+                    }
+                } else if (status === 'denied') {
+                     // If denied, remove the pending_cancellation status from the user if it was set
+                     const cancellationRequest = await cancellationRequestsCollection.findOne({ _id: new ObjectId(requestId) });
+                     if (cancellationRequest && cancellationRequest.userId) {
+                         await usersCollection.updateOne(
+                             { _id: new ObjectId(cancellationRequest.userId) },
+                             { $unset: { membershipStatus: "" } } // Remove the pending status
+                         );
+                     }
+                }
+
+                res.send({ message: 'Cancellation request processed successfully.', modifiedCount: result.modifiedCount });
+            } catch (error) {
+                console.error('Error processing cancellation request:', error);
+                res.status(500).send({ message: 'Failed to process cancellation request.' });
+            }
+        });
+
+        // DELETE: Admin deletes a cancellation request
+        // Protected by verifyJWT and verifyAdmin.
+        app.delete('/admin/cancellation-requests/:id', verifyJWT, verifyAdmin, async (req, res) => {
+            const requestId = req.params.id; // Request ID from URL parameters
+
+            if (!ObjectId.isValid(requestId)) { // Validate ID format
+                return res.status(400).send({ message: 'Invalid Request ID format.' });
+            }
+
+            try {
+                const result = await cancellationRequestsCollection.deleteOne({ _id: new ObjectId(requestId) }); // Delete by ID
+
+                if (result.deletedCount === 1) { // Check if document was deleted
+                    res.send({ message: 'Cancellation request deleted successfully.' });
+                } else {
+                    res.status(404).send({ message: 'Cancellation request not found.' });
+                }
+            } catch (error) {
+                console.error('Error deleting cancellation request:', error);
+                res.status(500).send({ message: 'Failed to delete cancellation request.' });
+            }
+        });
+
+        // Base route for API status check
         app.get('/', (req, res) => {
             res.send('DevTalks API is running');
         });
 
+        // Start the Express server on the specified port
         app.listen(port, () => {
             console.log(`DevTalks server running on port ${port}`);
         });
     } catch (err) {
+        // Log any errors that occur during database connection or server startup
         console.error('❌ Server Error:', err);
     }
 }
 
+// Execute the main `run` function and catch any unhandled promise rejections
 run().catch(console.dir);

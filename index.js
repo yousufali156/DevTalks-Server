@@ -1,3 +1,6 @@
+// Backend Code (Express.js) - Fixed and Consolidated
+
+// Import necessary modules
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
@@ -116,6 +119,13 @@ async function run() {
         await postsCollection.updateMany(
             {},
             [{ $set: { tag: { $toLower: "$tag" } } }]
+        );
+
+        // NEW One-time operation: Set default 'visibility' to 'public' for existing posts without a visibility field
+        // This ensures older posts are visible in "All Posts" by default.
+        await postsCollection.updateMany(
+            { visibility: { $exists: false } }, // Find documents where 'visibility' field does not exist
+            { $set: { visibility: 'public' } }   // Set 'visibility' to 'public'
         );
 
         // --- API Routes ---
@@ -248,50 +258,77 @@ async function run() {
                 let postsToReturn;
                 let totalPostsCount;
 
-                if (sortBy === 'popularity') {
-                    // Aggregate to calculate voteDifference and then sort
-                    const aggregationPipeline = [
-                        { $match: query }, // Apply initial query (e.g., visibility, tag)
-                        {
-                            $addFields: {
-                                // Calculate upVote and downVote counts from the 'votes' object
-                                calculatedUpVote: {
-                                    $size: {
-                                        $filter: {
-                                            input: { $objectToArray: "$votes" },
-                                            as: "vote",
-                                            cond: { $eq: ["$$vote.v", "up"] }
-                                        }
+                // Define the base aggregation pipeline stages that apply to all requests
+                let baseAggregationPipeline = [
+                    { $match: query }, // Apply initial query (e.g., visibility, tag)
+                    // Convert _id to string for consistent lookup if comments.postId is string
+                    // This is crucial if comments.postId is stored as a string representation of ObjectId
+                    {
+                        $addFields: {
+                            _idString: { $toString: "$_id" } // Convert ObjectId to string for lookup
+                        }
+                    },
+                    {
+                        $lookup: {
+                            from: 'comments', // The name of your comments collection
+                            localField: '_idString', // Now matching string with string
+                            foreignField: 'postId', // Assuming postId in comments is also a string (ObjectId.toString())
+                            as: 'postComments'
+                        }
+                    },
+                    {
+                        $addFields: {
+                            // Calculate upVote and downVote from the 'votes' object
+                            // Handle cases where 'votes' might be missing or not an object
+                            upVote: { 
+                                $size: {
+                                    $filter: {
+                                        input: { $cond: { if: "$votes", then: { $objectToArray: "$votes" }, else: [] } },
+                                        as: "vote",
+                                        cond: { $eq: ["$$vote.v", "up"] }
                                     }
-                                },
-                                calculatedDownVote: {
-                                    $size: {
-                                        $filter: {
-                                            input: { $objectToArray: "$votes" },
-                                            as: "vote",
-                                            cond: { $eq: ["$$vote.v", "down"] }
-                                        }
+                                }
+                            },
+                            downVote: { 
+                                $size: {
+                                    $filter: {
+                                        input: { $cond: { if: "$votes", then: { $objectToArray: "$votes" }, else: [] } },
+                                        as: "vote",
+                                        cond: { $eq: ["$$vote.v", "down"] }
                                     }
-                                },
-                                voteDifference: { $subtract: ["$calculatedUpVote", "$calculatedDownVote"] }
-                            }
-                        },
-                        { $sort: { voteDifference: -1 } }, // Sort by popularity descending
-                        { $skip: skip },
-                        { $limit: limitNum }
-                    ];
+                                }
+                            },
+                            // Calculate commentCount from the lookup result
+                            commentCount: { $size: "$postComments" },
+                            // Calculate voteDifference for popularity sorting
+                            voteDifference: { $subtract: ["$upVote", "$downVote"] }
+                        }
+                    },
+                    {
+                        $project: {
+                            postComments: 0, // Remove the temporary postComments array
+                            _idString: 0 // Remove the temporary _idString field
+                            // Keep other fields like _id, title, description, tag, authorName, etc.
+                        }
+                    }
+                ];
 
-                    postsToReturn = await postsCollection.aggregate(aggregationPipeline).toArray();
-                    totalPostsCount = await postsCollection.countDocuments(query); // Get total count for pagination
+                // Add sorting based on sortBy parameter
+                if (sortBy === 'popularity') {
+                    baseAggregationPipeline.push({ $sort: { voteDifference: -1 } });
                 } else {
-                    // Default flow: Find posts, sort by newest, and apply pagination
-                    postsToReturn = await postsCollection.find(query)
-                        .sort({ createdAt: -1 }) // Default sort by newest
-                        .skip(skip)
-                        .limit(limitNum)
-                        .toArray();
-                    totalPostsCount = await postsCollection.countDocuments(query); // Get total count for pagination
+                    baseAggregationPipeline.push({ $sort: { createdAt: -1 } }); // Default to newest
                 }
+
+                // Get total count before applying skip and limit for pagination
+                // Use countDocuments with the initial query for accurate total count
+                totalPostsCount = await postsCollection.countDocuments(query);
+
+                // Add pagination stages to the main pipeline
+                baseAggregationPipeline.push({ $skip: skip });
+                baseAggregationPipeline.push({ $limit: limitNum });
+
+                postsToReturn = await postsCollection.aggregate(baseAggregationPipeline).toArray();
                 
                 res.json({ posts: postsToReturn, totalPosts: totalPostsCount });
 
